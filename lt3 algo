@@ -1,0 +1,417 @@
+"""LT3 (Dynamic Order Arrival) tender bot - v3.
+
+  * --dry-run evaluates tenders only; never POST/DELETE.
+  * Open tenders are re-evaluated every loop for their whole 30 s window; ones we never
+    like simply expire. Liquidity arrives over time in LT3.
+  * Unwind: marketable LIMIT orders at a break-even floor (never sell below tender price
+    + fee, never buy above tender price - fee), re-priced every second; after PATIENCE
+    ticks, or near the end of the case, MARKET orders.
+  * Exact position bookkeeping from order fills, so no over-selling / flipping.
+  * Accepts only when flat, so we never trade while a tender we're considering is open.
+
+Every run creates one folder lt3_runs/<date_time>/ next to this script:
+  run.log      everything printed on screen, with timestamps and tick
+  errors.log   only problems: HTTP errors, timeouts/retries, rate limits,
+               stop reasons with traceback, and positions/open orders at stop
+  market.csv   per tick & ticker: last, bid, ask, sizes, spread, volume, position,
+               visible depth and 25k-share VWAP on each side, trader NLV
+  tenders.csv  every tick a tender is open: price, offer/expiry tick, VWAP to unwind the
+               full size, net edge after fee, est. P/L, and the bot's decision; a GONE row
+               when it disappears (position column shows whether it was accepted)
+  book.jsonl   per tick & ticker: top 20 bid/ask levels, for replaying later
+Recording is best effort: if it fails, the problem goes to errors.log and trading continues.
+Use --no-record to switch recording off.
+"""
+import argparse
+import csv
+import json
+import logging
+import math
+import os
+import time
+from datetime import datetime
+
+import requests
+
+API_KEY = 'fu'
+BASE = 'http://localhost:9999/v1'
+CAP = {'CRZY': 25000, 'TAME': 10000}   # max order size
+FEE = 0.02                             # per share, charged on market trades only
+MIN_EDGE = 0.015                       # required net profit per share
+NET_LIMIT, GROSS_LIMIT = 100000, 250000
+END_BUFFER = 15      # don't accept tenders in the last N ticks
+PATIENCE = 10        # ticks to work break-even limit orders before going MARKET
+FORCE_MARKET = 20    # in the last N ticks, unwind with MARKET orders only
+REPRICE_SEC = 1.0    # how long resting limit orders sit before cancel/re-place
+LOG_EVERY = 5        # ticks between repeated WAIT log lines for the same tender
+GET_RETRIES = 3      # retries for GET requests on timeout / connection error (never for POST/DELETE)
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--key', default=API_KEY)
+parser.add_argument('--dry-run', action='store_true', help='evaluate tenders only; never POST/DELETE')
+parser.add_argument('--no-record', action='store_true', help='do not write market/tender/book data files')
+args = parser.parse_args()
+LIVE = not args.dry_run
+s = requests.Session()
+s.headers['X-API-Key'] = args.key
+
+# ---------------------------------------------------------------- logging
+TICK = None   # last known case tick, stamped on every log line
+
+
+class _TickFilter(logging.Filter):
+    def filter(self, record):
+        record.tick = '-' if TICK is None else TICK
+        return True
+
+
+RUN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lt3_runs',
+                       datetime.now().strftime('%Y%m%d_%H%M%S'))
+os.makedirs(RUN_DIR, exist_ok=True)
+log = logging.getLogger('lt3v3')
+log.setLevel(logging.INFO)
+log.addFilter(_TickFilter())
+_file_fmt = logging.Formatter('%(asctime)s.%(msecs)03d tick=%(tick)s %(levelname)s %(message)s', '%H:%M:%S')
+for path, level, fmt in [
+    (None, logging.INFO, logging.Formatter('%(message)s')),
+    (os.path.join(RUN_DIR, 'run.log'), logging.INFO, _file_fmt),
+    (os.path.join(RUN_DIR, 'errors.log'), logging.WARNING, _file_fmt),
+]:
+    h = logging.StreamHandler() if path is None else logging.FileHandler(path, encoding='utf-8', delay=True)
+    h.setLevel(level)
+    h.setFormatter(fmt)
+    log.addHandler(h)
+
+
+def api(method, path, **params):
+    attempt = 0
+    while True:
+        try:
+            r = s.request(method, BASE + path, params=params, timeout=3)
+        except (requests.Timeout, requests.ConnectionError) as e:
+            attempt += 1
+            # Retrying a POST could duplicate an order or tender acceptance, so only GETs retry.
+            if method != 'GET' or attempt > GET_RETRIES:
+                log.error('%s %s %s failed after %d attempt(s): %r', method, path, params, attempt, e)
+                raise
+            log.warning('%s %s timeout/connection error (attempt %d/%d): %r', method, path, attempt, GET_RETRIES, e)
+            time.sleep(.2 * attempt)
+            continue
+        if r.status_code == 429:
+            wait = float(r.headers.get('Retry-After', 0.3))
+            log.warning('Rate limited on %s %s; waiting %.2fs', method, path, wait)
+            time.sleep(wait)
+            continue
+        if r.status_code >= 400:
+            log.error('HTTP %s on %s %s %s: %s', r.status_code, method, path, params, r.text[:500])
+        r.raise_for_status()
+        return r.json() if r.content else {}
+
+
+def positions():
+    p = {x['ticker']: int(x['position']) for x in api('GET', '/securities')}
+    if not CAP.keys() <= p.keys():
+        raise RuntimeError(f'Not the expected LT3 securities: {sorted(p)}')
+    return {k: p[k] for k in CAP}
+
+
+def estimate(ticker, action, quantity):
+    """VWAP we'd get unwinding `quantity` into the visible book right now."""
+    book = api('GET', '/securities/book', ticker=ticker, limit=100)
+    side = 'bids' if action == 'BUY' else 'asks'   # we BUY the block -> sell into bids
+    levels = sorted(book[side], key=lambda x: float(x['price']), reverse=action == 'BUY')
+    remaining, value = quantity, 0.0
+    for x in levels:
+        q = min(remaining, max(0, int(x['quantity']) - int(x.get('quantity_filled', 0))))
+        value += q * float(x['price'])
+        remaining -= q
+        if remaining == 0:
+            return value / quantity
+    return None
+
+
+def evaluate(t, p):
+    k, a, q, price = t['ticker'], t['action'].upper(), int(t['quantity']), float(t['price'])
+    if k not in CAP or a not in ('BUY', 'SELL') or q <= 0:
+        return False, 'unsupported tender'
+    after = dict(p)
+    after[k] += q if a == 'BUY' else -q
+    if abs(sum(after.values())) > NET_LIMIT or sum(map(abs, after.values())) > GROSS_LIMIT:
+        return False, 'position limit'
+    vwap = estimate(k, a, q)
+    if vwap is None:
+        return False, 'insufficient visible depth'
+    edge = (vwap - price if a == 'BUY' else price - vwap) - FEE
+    return edge >= MIN_EDGE, f'VWAP={vwap:.4f}, net edge={edge:.4f}, estimated P/L={q*edge:.2f}'
+
+
+# ---------------------------------------------------------------- data recording
+def _avail(lv):
+    return max(0, int(lv['quantity']) - int(lv.get('quantity_filled', 0)))
+
+
+def _side(levels, desc, qty):
+    """Levels -> (sorted levels, visible depth, VWAP to fill qty or None)."""
+    lv = sorted(levels, key=lambda x: float(x['price']), reverse=desc)
+    rem, val = qty, 0.0
+    vwap = None
+    for x in lv:
+        q = min(rem, _avail(x))
+        val += q * float(x['price'])
+        rem -= q
+        if rem == 0:
+            vwap = val / qty
+            break
+    return lv, sum(_avail(x) for x in lv), vwap
+
+
+class Recorder:
+    MARKET_F = ['time', 'tick', 'ticker', 'last', 'bid', 'ask', 'bid_size', 'ask_size', 'spread', 'volume',
+                'position', 'bid_depth', 'ask_depth', 'bid_vwap_25k', 'ask_vwap_25k', 'nlv']
+    TENDER_F = ['time', 'tick', 'event', 'tender_id', 'ticker', 'action', 'quantity', 'price', 'offer_tick',
+                'expires', 'unwind_vwap', 'net_edge', 'est_pnl', 'position', 'bot_decision']
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.last_tick = None
+        self.open = {}
+        self.decision = {}          # tender_id -> latest bot decision text
+        self.skipped = 0
+        if not enabled:
+            return
+        self.files = []
+        self.market = self._csv('market.csv', self.MARKET_F)
+        self.tenders = self._csv('tenders.csv', self.TENDER_F)
+        self.book = open(os.path.join(RUN_DIR, 'book.jsonl'), 'w', encoding='utf-8')
+        self.files.append(self.book)
+
+    def _csv(self, name, fields):
+        f = open(os.path.join(RUN_DIR, name), 'w', newline='', encoding='utf-8')
+        self.files.append(f)
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        return w
+
+    def snapshot(self, tick):
+        """Record once per new tick. Never raises: trading matters more than data."""
+        if not self.enabled or tick == self.last_tick:
+            return
+        if self.last_tick is not None and tick > self.last_tick + 1:
+            self.skipped += tick - self.last_tick - 1     # usually while the bot is busy unwinding
+        self.last_tick = tick
+        try:
+            self._snapshot(tick)
+        except Exception as e:
+            log.warning('Recording failed at tick %s: %r (trading continues)', tick, e)
+
+    def _snapshot(self, tick):
+        now = datetime.now().strftime('%H:%M:%S.%f')[:-3]
+        secs = {x['ticker']: x for x in api('GET', '/securities')}
+        try:
+            nlv = api('GET', '/trader').get('nlv')
+        except Exception:
+            nlv = None
+        books = {}
+        for k in CAP:
+            sec = secs.get(k, {})
+            b = books[k] = api('GET', '/securities/book', ticker=k, limit=100)
+            bids, bid_depth, bid_vwap = _side(b['bids'], True, 25000)
+            asks, ask_depth, ask_vwap = _side(b['asks'], False, 25000)
+            bid, ask = sec.get('bid'), sec.get('ask')
+            self.market.writerow({
+                'time': now, 'tick': tick, 'ticker': k, 'last': sec.get('last'), 'bid': bid, 'ask': ask,
+                'bid_size': sec.get('bid_size'), 'ask_size': sec.get('ask_size'),
+                'spread': round(ask - bid, 4) if bid and ask else None, 'volume': sec.get('volume'),
+                'position': sec.get('position'), 'bid_depth': bid_depth, 'ask_depth': ask_depth,
+                'bid_vwap_25k': bid_vwap and round(bid_vwap, 4), 'ask_vwap_25k': ask_vwap and round(ask_vwap, 4),
+                'nlv': nlv})
+            self.book.write(json.dumps({'tick': tick, 'ticker': k,
+                                        'bids': [[x['price'], _avail(x)] for x in bids[:20]],
+                                        'asks': [[x['price'], _avail(x)] for x in asks[:20]]}) + '\n')
+        current = {}
+        for t in api('GET', '/tenders'):
+            tid, k, a = t['tender_id'], t['ticker'], t['action'].upper()
+            q, price = int(t['quantity']), float(t['price'])
+            current[tid] = t
+            vwap = edge = pnl = None
+            if k in books:   # we BUY the block -> unwind into bids; we SELL it -> into asks
+                _, _, vwap = _side(books[k]['bids' if a == 'BUY' else 'asks'], a == 'BUY', q)
+                if vwap is not None:
+                    edge = (vwap - price if a == 'BUY' else price - vwap) - FEE
+                    pnl = round(q * edge, 2)
+            self.tenders.writerow({
+                'time': now, 'tick': tick, 'event': 'OPEN', 'tender_id': tid, 'ticker': k, 'action': a,
+                'quantity': q, 'price': price, 'offer_tick': t.get('tick'), 'expires': t.get('expires'),
+                'unwind_vwap': vwap and round(vwap, 4), 'net_edge': edge and round(edge, 4), 'est_pnl': pnl,
+                'position': secs.get(k, {}).get('position'), 'bot_decision': self.decision.get(tid, 'not evaluated')})
+        for tid, t in self.open.items():
+            if tid not in current:
+                k = t['ticker']
+                self.tenders.writerow({
+                    'time': now, 'tick': tick, 'event': 'GONE', 'tender_id': tid, 'ticker': k,
+                    'action': t['action'], 'quantity': t['quantity'], 'price': t['price'],
+                    'offer_tick': t.get('tick'), 'expires': t.get('expires'),
+                    'position': secs.get(k, {}).get('position'), 'bot_decision': self.decision.get(tid, 'not evaluated')})
+        self.open = current
+        for f in self.files:
+            f.flush()
+
+    def close(self):
+        if self.enabled:
+            log.info('Recorded %s ticks of data (%d ticks skipped while busy)', self.last_tick, self.skipped)
+            for f in self.files:
+                f.close()
+
+
+rec = Recorder(not args.no_record)
+
+
+# ---------------------------------------------------------------- unwinding
+def open_orders(k):
+    return [o for o in api('GET', '/orders', status='OPEN') if o['ticker'] == k]
+
+
+def settle(job):
+    """Cancel our resting orders, then return the confirmed position."""
+    k = job['ticker']
+    if not job['oids']:
+        return positions()[k]
+    api('POST', '/commands/cancel', ticker=k)
+    deadline = time.monotonic() + 3
+    while open_orders(k):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f'Could not cancel open {k} orders {job["oids"]}')
+        time.sleep(.1)
+    filled = sum(int(api('GET', f'/orders/{oid}').get('quantity_filled', 0)) for oid in job['oids'])
+    expected = job['ref_pos'] + (filled if job['action'] == 'BUY' else -filled)
+    if abs(expected) > abs(job['ref_pos']) or expected * job['ref_pos'] < 0:
+        raise RuntimeError(f'Unexpected fill on {k}: ref_pos={job["ref_pos"]}, filled={filled}, orders={job["oids"]}')
+    deadline = time.monotonic() + 3
+    while (actual := positions()[k]) != expected:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f'{k} position not confirmed: expected {expected}, RIT shows {actual}')
+        time.sleep(.1)
+    if filled:
+        log.info('FILLED %s %s %d (position now %d)', k, job['action'], filled, expected)
+    job['oids'] = []
+    return expected
+
+
+def unwind_step(job, tick, ticks_per_period):
+    """One cancel/re-place cycle. Returns True once flat."""
+    k = job['ticker']
+    pos = settle(job)
+    if pos == 0:
+        return True
+    action = 'SELL' if pos > 0 else 'BUY'
+    market = tick - job['start_tick'] >= PATIENCE or ticks_per_period - tick <= FORCE_MARKET
+    job.update(action=action, ref_pos=pos, market=market)
+    remaining = abs(pos)
+    while remaining:
+        q = min(remaining, CAP[k])
+        if market:
+            o = api('POST', '/orders', ticker=k, type='MARKET', quantity=q, action=action)
+        else:
+            o = api('POST', '/orders', ticker=k, type='LIMIT', quantity=q, action=action, price=job['floor'])
+        job['oids'].append(o['order_id'])
+        remaining -= q
+    log.info('UNWIND %s %s %d %s', k, action, abs(pos), 'MARKET' if market else f'LIMIT@{job["floor"]:.2f}')
+    return False
+
+
+def floor_price(t):
+    """Break-even price for unwinding: sell >= price+fee, buy <= price-fee (rounded safely to cents)."""
+    p = float(t['price'])
+    if t['action'].upper() == 'BUY':          # we're long -> selling
+        return math.ceil(round((p + FEE) * 100, 6)) / 100
+    return math.floor(round((p - FEE) * 100, 6)) / 100
+
+
+# ---------------------------------------------------------------- main loop
+def main():
+    global TICK
+    if LIVE and any(positions().values()):
+        raise RuntimeError('Start with flat positions; existing positions are not managed.')
+    log.info('LIVE SIMULATION' if LIVE else 'DRY RUN (no POST/DELETE)')
+    job, ever_accepted, last_log, dry_accepted = None, False, {}, set()
+    while True:
+        case = api('GET', '/case')
+        if case.get('status') != 'ACTIVE':
+            if ever_accepted or not LIVE and dry_accepted:
+                log.info('Case no longer active; final positions: %s', positions())
+                if job:
+                    log.error('Case ended while still unwinding %s', job['ticker'])
+                return
+            time.sleep(.5)
+            continue
+        tick = TICK = int(case['tick'])
+        tpp = int(case.get('ticks_per_period') or 300)
+        rec.snapshot(tick)
+
+        if job:                                    # unwinding: no new tenders until flat
+            if unwind_step(job, tick, tpp):
+                log.info('FLAT %s (accepted at tick %d)', job['ticker'], job['start_tick'])
+                job = None
+            else:
+                time.sleep(.15 if job['market'] else REPRICE_SEC)
+            continue
+
+        p = positions()
+        if LIVE and any(p.values()):
+            raise RuntimeError(f'Unexpected position {p}: stop and inspect manually')
+        for t in api('GET', '/tenders'):
+            tid = t['tender_id']
+            if tid in dry_accepted:
+                continue
+            ok, reason = evaluate(t, p)
+            if tpp - tick < END_BUFFER:
+                ok, reason = False, 'near end of period'
+            desc = f'{tid} {t["action"]} {t["quantity"]} {t["ticker"]} @ {t["price"]}'
+            rec.decision[tid] = f'{"ACCEPT" if ok else "WAIT"} tick {tick}: {reason}'
+            if not ok:                             # keep watching; it may pass later in its window
+                if tick - last_log.get(tid, -99) >= LOG_EVERY:
+                    log.info('WAIT %s %s', desc, reason)
+                    last_log[tid] = tick
+                continue
+            log.info('ACCEPT %s %s', desc, reason)
+            if not LIVE:
+                dry_accepted.add(tid)
+                continue
+            result = api('POST', f'/tenders/{tid}', price=t['price'])
+            if result.get('success') is not True:
+                raise RuntimeError(f'Tender {tid} acceptance not confirmed: {result}')
+            ever_accepted = True
+            expected = int(t['quantity']) * (1 if t['action'].upper() == 'BUY' else -1)
+            deadline = time.monotonic() + 3
+            while (actual := positions()[t['ticker']]) != expected:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f'Tender {tid} position not confirmed: expected {expected}, RIT shows {actual}')
+                time.sleep(.1)
+            job = {'ticker': t['ticker'], 'floor': floor_price(t), 'start_tick': tick, 'oids': [], 'ref_pos': expected}
+            break
+        time.sleep(.15)
+
+
+def dump_state():
+    """Best effort: write positions and open orders to the error log after a stop."""
+    try:
+        log.error('State at stop: positions=%s', positions())
+        for o in api('GET', '/orders', status='OPEN'):
+            log.error('  open order: %s %s %s qty=%s filled=%s @ %s id=%s', o.get('ticker'), o.get('action'),
+                      o.get('type'), o.get('quantity'), o.get('quantity_filled'), o.get('price'), o.get('order_id'))
+    except Exception as e:  # RIT may be unreachable; don't hide the original error
+        log.error('Could not read state at stop: %r', e)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        log.warning('Stopped by user (Ctrl+C). Check remaining positions and open orders manually.')
+        dump_state()
+    except Exception:
+        log.exception('STOP: bot halted. Check RIT connection, API permissions, open orders and positions manually.')
+        dump_state()
+    finally:
+        rec.close()
+        log.info('Logs and data saved in %s', RUN_DIR)
